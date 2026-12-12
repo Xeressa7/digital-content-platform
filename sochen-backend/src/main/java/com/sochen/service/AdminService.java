@@ -34,6 +34,7 @@ import com.sochen.repository.SubscriptionRepository;
 import com.sochen.repository.SystemModuleRepository;
 import com.sochen.repository.UserLikeRepository;
 import com.sochen.repository.UserRepository;
+import com.sochen.repository.PaymentRepository;
 import com.sochen.repository.WeeklyDeliveryRepository;
 import com.sochen.util.DisplayFormatter;
 import org.springframework.stereotype.Service;
@@ -67,6 +68,7 @@ public class AdminService {
     private final OfflineContentRepository offlineContentRepository;
     private final ContentHeartbeatRepository heartbeatRepository;
     private final CreatorEarningRepository earningRepository;
+    private final PaymentRepository paymentRepository;
 
     public AdminService(PendingContentRepository pendingRepo,
                         DistributionRegionRepository regionRepo,
@@ -81,7 +83,8 @@ public class AdminService {
                         UserLikeRepository userLikeRepository,
                         OfflineContentRepository offlineContentRepository,
                         ContentHeartbeatRepository heartbeatRepository,
-                        CreatorEarningRepository earningRepository) {
+                        CreatorEarningRepository earningRepository,
+                        PaymentRepository paymentRepository) {
         this.pendingRepo = pendingRepo;
         this.regionRepo = regionRepo;
         this.systemRepo = systemRepo;
@@ -96,6 +99,7 @@ public class AdminService {
         this.offlineContentRepository = offlineContentRepository;
         this.heartbeatRepository = heartbeatRepository;
         this.earningRepository = earningRepository;
+        this.paymentRepository = paymentRepository;
     }
 
     @Transactional(readOnly = true)
@@ -153,22 +157,46 @@ public class AdminService {
 
     @Transactional(readOnly = true)
     public AdminStatsDTO getStats() {
-        // Amortize yearly subscriptions (price/12) so MRR reflects monthly recurring revenue
-        List<Subscription> activeSubscriptions = subscriptionRepository.findAllByActive(true);
-        long activeSubscribers = activeSubscriptions.size();
-        BigDecimal monthlyRevenue = activeSubscriptions.stream()
-                .map(s -> "yearly".equalsIgnoreCase(s.getPlanId())
-                        ? s.getPrice().divide(BigDecimal.valueOf(12), 2, java.math.RoundingMode.HALF_UP)
-                        : s.getPrice())
+        YearMonth now = YearMonth.now();
+        OffsetDateTime monthStart = now.atDay(1).atStartOfDay().atOffset(java.time.ZoneOffset.UTC);
+        OffsetDateTime monthEnd = now.plusMonths(1).atDay(1).atStartOfDay().atOffset(java.time.ZoneOffset.UTC);
+
+        // Cash-basis: revenue = sum of actual payments this calendar month
+        List<com.sochen.domain.Payment> monthPayments = paymentRepository.findAllBySuccessTrue().stream()
+                .filter(p -> !p.getCreatedAt().isBefore(monthStart) && p.getCreatedAt().isBefore(monthEnd))
+                .toList();
+        BigDecimal monthlyRevenue = monthPayments.stream()
+                .map(com.sochen.domain.Payment::getAmount)
                 .reduce(BigDecimal.ZERO, BigDecimal::add);
 
-        long publishedContent    = contentRepository.count();
-        long pendingApprovals    = pendingRepo.countByStatus("PENDING");
-        long totalContent        = publishedContent + pendingApprovals;
-        long totalUsers          = userRepository.countByRoleNot("ADMIN");
+        // If no payment records (e.g., admin-granted subs), fall back to active sub prices this month
+        if (monthlyRevenue.compareTo(BigDecimal.ZERO) == 0) {
+            List<Subscription> activeSubs = subscriptionRepository.findAllByActive(true);
+            monthlyRevenue = activeSubs.stream()
+                    .map(Subscription::getPrice)
+                    .reduce(BigDecimal.ZERO, BigDecimal::add);
+        }
+
+        long activeSubscribers = subscriptionRepository.countByActive(true);
+        long publishedContent = contentRepository.count();
+        long pendingApprovals = pendingRepo.countByStatus("PENDING");
+        long totalUsers = userRepository.countByRoleNot(UserRole.ADMIN);
+
+        // Churn rate: inactive / total subscription records
+        long totalSubscriptions = subscriptionRepository.count();
+        long inactiveSubscriptions = totalSubscriptions - activeSubscribers;
+        String churnRate;
+        if (totalSubscriptions == 0) {
+            churnRate = "—";
+        } else if (inactiveSubscriptions == 0) {
+            churnRate = "%0,0";
+        } else {
+            long pct = inactiveSubscriptions * 100 / totalSubscriptions;
+            churnRate = "%" + pct + ",0";
+        }
 
         BigDecimal arpu = activeSubscribers > 0
-                ? monthlyRevenue.divide(BigDecimal.valueOf(activeSubscribers), 2, java.math.RoundingMode.HALF_UP)
+                ? monthlyRevenue.divide(BigDecimal.valueOf(activeSubscribers), 2, RoundingMode.HALF_UP)
                 : BigDecimal.ZERO;
 
         return new AdminStatsDTO(
@@ -180,7 +208,7 @@ public class AdminService {
                 pendingApprovals > 0 ? "+" + pendingApprovals + " beklemede" : "—",
                 DisplayFormatter.formatThousands(totalUsers),
                 "—",
-                "%0,0",
+                churnRate,
                 "—",
                 DisplayFormatter.formatCurrencyDecimal(arpu),
                 "—"
@@ -189,37 +217,112 @@ public class AdminService {
 
     @Transactional(readOnly = true)
     public List<FinancialDataPointDTO> getFinancialSeries() {
-        List<Subscription> activeSubs = subscriptionRepository.findAllByActive(true);
-        BigDecimal currentMrr = activeSubs.stream()
-                .map(s -> "yearly".equalsIgnoreCase(s.getPlanId())
-                        ? s.getPrice().divide(BigDecimal.valueOf(12), 2, RoundingMode.HALF_UP)
-                        : s.getPrice())
-                .reduce(BigDecimal.ZERO, BigDecimal::add);
-        int subCount = activeSubs.size();
         DateTimeFormatter fmt = DateTimeFormatter.ofPattern("MMM yyyy", new Locale("tr", "TR"));
         YearMonth now = YearMonth.now();
+        int activeSubscribers = (int) subscriptionRepository.countByActive(true);
+
+        List<com.sochen.domain.Payment> allPayments = paymentRepository.findAllBySuccessTrue();
+
+        if (!allPayments.isEmpty()) {
+            // Cash-basis from payment history
+            java.util.Map<YearMonth, BigDecimal> revenueByMonth = new java.util.HashMap<>();
+            YearMonth earliest = now;
+            for (com.sochen.domain.Payment p : allPayments) {
+                YearMonth ym = YearMonth.from(p.getCreatedAt());
+                revenueByMonth.merge(ym, p.getAmount(), BigDecimal::add);
+                if (ym.isBefore(earliest)) earliest = ym;
+            }
+            List<FinancialDataPointDTO> result = new ArrayList<>();
+            YearMonth cursor = earliest;
+            while (!cursor.isAfter(now)) {
+                BigDecimal rev = revenueByMonth.getOrDefault(cursor, BigDecimal.ZERO);
+                result.add(new FinancialDataPointDTO(cursor.atDay(1).format(fmt), rev, activeSubscribers));
+                cursor = cursor.plusMonths(1);
+            }
+            return result;
+        }
+
+        // Fallback: derive purchase month from nextBillingDate when no payment records exist
+        List<Subscription> activeSubs = subscriptionRepository.findAllByActive(true);
+        java.util.Map<YearMonth, BigDecimal> revenueByMonth = new java.util.HashMap<>();
+        for (Subscription sub : activeSubs) {
+            LocalDate purchaseDate = "yearly".equalsIgnoreCase(sub.getPlanId())
+                    ? sub.getNextBillingDate().minusYears(1)
+                    : sub.getNextBillingDate().minusMonths(1);
+            YearMonth ym = YearMonth.from(purchaseDate);
+            revenueByMonth.merge(ym, sub.getPrice(), BigDecimal::add);
+        }
+
+        if (revenueByMonth.isEmpty()) {
+            List<FinancialDataPointDTO> result = new ArrayList<>();
+            for (int i = 2; i >= 0; i--) {
+                result.add(new FinancialDataPointDTO(now.minusMonths(i).atDay(1).format(fmt), BigDecimal.ZERO, 0));
+            }
+            return result;
+        }
+
+        YearMonth earliest = revenueByMonth.keySet().stream().min(java.util.Comparator.naturalOrder()).orElse(now);
         List<FinancialDataPointDTO> result = new ArrayList<>();
-        for (int i = 5; i >= 0; i--) {
-            String label = now.minusMonths(i).atDay(1).format(fmt);
-            result.add(new FinancialDataPointDTO(label, currentMrr, subCount));
+        YearMonth cursor = earliest;
+        while (!cursor.isAfter(now)) {
+            BigDecimal rev = revenueByMonth.getOrDefault(cursor, BigDecimal.ZERO);
+            result.add(new FinancialDataPointDTO(cursor.atDay(1).format(fmt), rev, activeSubscribers));
+            cursor = cursor.plusMonths(1);
         }
         return result;
     }
 
     @Transactional(readOnly = true)
     public List<RevenueDataPointDTO> getRevenueSeries() {
-        List<Subscription> activeSubs = subscriptionRepository.findAllByActive(true);
-        BigDecimal currentMrr = activeSubs.stream()
-                .map(s -> "yearly".equalsIgnoreCase(s.getPlanId())
-                        ? s.getPrice().divide(BigDecimal.valueOf(12), 2, RoundingMode.HALF_UP)
-                        : s.getPrice())
-                .reduce(BigDecimal.ZERO, BigDecimal::add);
         DateTimeFormatter fmt = DateTimeFormatter.ofPattern("MMM yyyy", new Locale("tr", "TR"));
         YearMonth now = YearMonth.now();
+
+        List<com.sochen.domain.Payment> allPayments = paymentRepository.findAllBySuccessTrue();
+
+        if (!allPayments.isEmpty()) {
+            java.util.Map<YearMonth, BigDecimal> revenueByMonth = new java.util.HashMap<>();
+            YearMonth earliest = now;
+            for (com.sochen.domain.Payment p : allPayments) {
+                YearMonth ym = YearMonth.from(p.getCreatedAt());
+                revenueByMonth.merge(ym, p.getAmount(), BigDecimal::add);
+                if (ym.isBefore(earliest)) earliest = ym;
+            }
+            List<RevenueDataPointDTO> result = new ArrayList<>();
+            YearMonth cursor = earliest;
+            while (!cursor.isAfter(now)) {
+                BigDecimal rev = revenueByMonth.getOrDefault(cursor, BigDecimal.ZERO);
+                result.add(new RevenueDataPointDTO(cursor.atDay(1).format(fmt), rev));
+                cursor = cursor.plusMonths(1);
+            }
+            return result;
+        }
+
+        // Fallback: derive from subscriptions
+        List<Subscription> activeSubs = subscriptionRepository.findAllByActive(true);
+        java.util.Map<YearMonth, BigDecimal> revenueByMonth = new java.util.HashMap<>();
+        for (Subscription sub : activeSubs) {
+            LocalDate purchaseDate = "yearly".equalsIgnoreCase(sub.getPlanId())
+                    ? sub.getNextBillingDate().minusYears(1)
+                    : sub.getNextBillingDate().minusMonths(1);
+            YearMonth ym = YearMonth.from(purchaseDate);
+            revenueByMonth.merge(ym, sub.getPrice(), BigDecimal::add);
+        }
+
+        if (revenueByMonth.isEmpty()) {
+            List<RevenueDataPointDTO> result = new ArrayList<>();
+            for (int i = 2; i >= 0; i--) {
+                result.add(new RevenueDataPointDTO(now.minusMonths(i).atDay(1).format(fmt), BigDecimal.ZERO));
+            }
+            return result;
+        }
+
+        YearMonth earliest = revenueByMonth.keySet().stream().min(java.util.Comparator.naturalOrder()).orElse(now);
         List<RevenueDataPointDTO> result = new ArrayList<>();
-        for (int i = 5; i >= 0; i--) {
-            String label = now.minusMonths(i).atDay(1).format(fmt);
-            result.add(new RevenueDataPointDTO(label, currentMrr));
+        YearMonth cursor = earliest;
+        while (!cursor.isAfter(now)) {
+            BigDecimal rev = revenueByMonth.getOrDefault(cursor, BigDecimal.ZERO);
+            result.add(new RevenueDataPointDTO(cursor.atDay(1).format(fmt), rev));
+            cursor = cursor.plusMonths(1);
         }
         return result;
     }
@@ -229,6 +332,19 @@ public class AdminService {
         java.util.Map<Long, Subscription> subMap = subscriptionRepository.findAll().stream()
                 .collect(java.util.stream.Collectors.toMap(Subscription::getUserId, s -> s,
                         (a, b) -> a));
+
+        // Cash-basis: this month's payment per user
+        YearMonth now = YearMonth.now();
+        OffsetDateTime monthStart = now.atDay(1).atStartOfDay().atOffset(java.time.ZoneOffset.UTC);
+        OffsetDateTime monthEnd = now.plusMonths(1).atDay(1).atStartOfDay().atOffset(java.time.ZoneOffset.UTC);
+
+        java.util.Map<Long, BigDecimal> thisMonthPayments = paymentRepository.findAllBySuccessTrue().stream()
+                .filter(p -> !p.getCreatedAt().isBefore(monthStart) && p.getCreatedAt().isBefore(monthEnd))
+                .collect(java.util.stream.Collectors.groupingBy(
+                        com.sochen.domain.Payment::getUserId,
+                        java.util.stream.Collectors.reducing(BigDecimal.ZERO,
+                                com.sochen.domain.Payment::getAmount, BigDecimal::add)));
+
         return userRepository.findAll().stream()
                 .filter(u -> u.getRole() != UserRole.ADMIN)
                 .sorted(java.util.Comparator.comparing(User::getName))
@@ -237,7 +353,15 @@ public class AdminService {
                     boolean active = sub != null && sub.isActive();
                     String tier = active ? sub.getPlanName() : "Ücretsiz";
                     String status = active ? "Aktif" : "Ücretsiz";
-                    BigDecimal mrr = active ? sub.getPrice() : BigDecimal.ZERO;
+                    // Cash-basis monthly revenue: actual payment this month, or fallback for monthly subs
+                    BigDecimal mrr = thisMonthPayments.getOrDefault(u.getId(), BigDecimal.ZERO);
+                    if (mrr.compareTo(BigDecimal.ZERO) == 0 && active) {
+                        // No payment record this month — for monthly subscribers still show their price
+                        // (they continuously pay each month); yearly shows 0 after purchase month
+                        if ("monthly".equalsIgnoreCase(sub.getPlanId())) {
+                            mrr = sub.getPrice();
+                        }
+                    }
                     return new ManagedUserDTO(u.getId(), u.getName(), u.getEmail(), tier, status, mrr);
                 })
                 .toList();
